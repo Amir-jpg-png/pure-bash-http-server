@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+
+PORT=8080
+ADDRESS='0.0.0.0'
+DIR='.'
+
+fatal(){
+  echo '[fatal]' "$@" >&2
+  exit 1
+}
+
+mime-type(){
+  local f=$1
+  local bname=${f##*/}
+  local ext=${bname##*.}
+  [[ $bname == "$ext" ]] && ext=
+
+  case "$ext" in
+    html|htm) echo 'text/html';;
+    jpeg|jpg) echo 'image/jpeg';;
+    png) echo 'image/png';;
+    txt) echo 'text/plain';;
+    css) echo 'text/css';;
+    js) echo 'test/javascript';;
+    json) echo 'application/json';;
+    *) echo 'application/octet-stream';;
+  esac
+}
+
+htmlEncode(){
+  local s=$1
+
+  s=${s//&/\&amp;}
+  s=${s//</\&lt;}
+  s=${s//>/\&gt;}
+  s=${s//\"/\&quot;}
+  s=${s//\'/\&apos;}
+
+  echo "$s"
+}
+
+listDir(){
+  local d=$1
+
+  shopt -s nullglob dotglob
+  echo '<h1>Directory Listing</h1>'
+  echo "<h2>Directory: $(htmlEncode "$d")</h2>"
+  echo '<hr>'
+  echo '<ul>'
+
+  for f in .. "$d"/*; do
+    f=${f##*/}
+    printf '<li><a href="%s">%s</a></li>\n' \
+      "$(urlencode "$f")" \
+      "$(htmlEncode "$f")"
+  done
+
+  echo '</ul>'
+  echo '<hr>'
+}
+
+urlencode() {
+    # Usage: urlencode "string"
+    local LC_ALL=C
+    for (( i = 0; i < ${#1}; i++ )); do
+        : "${1:i:1}"
+        case "$_" in
+            [a-zA-Z0-9.~_-])
+                printf '%s' "$_"
+            ;;
+
+            *)
+                printf '%%%02X' "'$_"
+            ;;
+        esac
+    done
+    printf '\n'
+}
+
+urldecode() {
+    # Usage: urldecode "string"
+    : "${1//+/ }"
+    printf '%b\n' "${_//%/\\x}"
+}
+
+normalizePath(){
+  # Usage remove any unecessary or unsafe parts of a path
+  # /../../../../../etc/passwd
+  # >
+  # /etc/passwd
+
+  local path="/$1"
+  local parts
+  # Read in the path and split it into parts once a seperator '/' is reached
+  IFS='/' read -r -a parts <<< "$path"
+
+  local -a part
+  local -a out=()
+
+
+  #Go through every part and write into an array out
+  #Remove the part from out if it is '..'
+  for part in "${parts[@]}"; do
+    case "$part" in
+      '') ;;
+      '.') ;;
+      '..') unset 'out[-1]' 2>/dev/null;;
+      *) out+=("$part");;
+    esac
+  done
+
+  # Reattach parts into the normalized path
+  local s
+  s=$(IFS=/; echo "${out[*]}")
+  echo "/$s"
+}
+
+parseRequest(){
+  declare -gA REQ_INFO=()
+  declare -gA REQ_HEADERS=()
+
+  local state='status'
+
+  # Read in lines from stdin and remove carriage returns
+  # State Machine:
+  #   'status'  -> split the line into method, path and version then write into request info dictionairy
+  #   'headers' -> split the line into key, value pairs using ':' as seperator, write key: value pairs into request header [UNUSED]
+  #   'body' -> Not Implemented yet, for now an http request with a body is treated like an error
+  # The key value pairs REQ_INFO and REQ_HEADERS are stored as global variables accessible from anywhere
+
+  local line
+  while read -r line; do
+    line=${line%$'\r'}
+    case "$state" in
+      'status')
+        local method path version
+        read -r method path version <<< "$line"
+        REQ_INFO[method]=$method
+        REQ_INFO[path]=$path
+        REQ_INFO[version]=$version
+        state='headers'
+        ;;
+      'headers')
+        if [[ -z $line ]]; then
+          break
+        fi
+        local key value
+        IFS=: read -r key value <<< "$line"
+        key=${key,,}
+        value=${value# *}
+        REQ_HEADERS[$key]="$value"
+        # parse headers
+        ;;
+      'body')
+        fatal 'Body parsing not supported'
+        ;;
+    esac
+  done
+}
+
+processRequest(){
+  local fd=$1
+
+  parseRequest <&"$fd"
+
+  # Validate Request
+
+  [[ ${REQ_INFO[version]} == "HTTP/1.1" ]] || fatal 'unsupported HTTP version'
+  [[ ${REQ_INFO[method]} == "GET" ]] || fatal 'unsupported HTTP method'
+  [[ ${REQ_INFO[path]} == /* ]] || fatal 'unsupported request path'
+
+  # Reply
+
+  # /../foo%20bar.txt?=version2
+  local path="${REQ_INFO[path]}"
+
+  # Making Path relative using substrings
+  # ../foo%20bar.txt?=version2
+  path=${path:1}
+
+  # Removing Query from pathname [query is unused for now]
+  # ../foo%20bar.txt
+  local query
+  IFS='?' read -r path query <<< "$path"
+
+  # urldecoding path
+  # ../'foo bar.txt'
+  path=$(urldecode "$path")
+
+  # Normalizing path
+  # /'foo bar.txt'
+  path=$(normalizePath "$path")
+
+  # Making Path relative using substrings
+  # 'foo bar.txt'
+  path=${path:1}
+
+  # Turning Path into current directory if path is empty
+  path=${path:-.}
+
+
+  # PATH:
+  #   entry in totry is a file -> serve static file
+  #   path is a directory -> serve static html file, displaying director
+  #   path is neither file nor directory -> 404 File not Found
+
+  local totry=(
+    "$path"
+    "$path/index.html"
+    "$path/index.htm"
+  )
+
+  local try file
+  for try in "${totry[@]}"; do
+    if [[ -f $try ]]; then
+      file="$try"
+      break
+    fi
+  done
+
+  # Build correct HTTP message, and serve file, html displaying dir or 404 File not found
+  if [[ -n $file ]]; then
+    local mime
+    mime=$(mime-type "$file")
+    printf 'HTTP/1.1 200 OK\r\n' >&"$fd"
+    printf 'Content-Type: %s\r\n' $mime >&"$fd"
+    printf '\r\n' >&"$fd"
+    cat "$file">&"$fd"
+  elif [[ -d $path ]]; then
+    mime=$(mime-type "$file")
+    printf 'HTTP/1.1 200 OK\r\n' >&"$fd"
+    printf 'Content-Type: %s\r\n' $mime >&"$fd"
+    printf '\r\n' >&"$fd"
+    listDir "$path" >&"$fd"
+  else
+    printf 'HTTP/1.1 404 Not Found\r\n' >&"$fd"
+    printf '\r\n' >&"$fd"
+  fi
+
+}
+
+main (){
+  # Accept is a bash loadable
+  #   listens for and accepts a remote network connection on a given port
+  #   can only accept a single connection
+  enable accept || fatal 'failed to load accept'
+
+  # Accept ADDRESS to listen on, PORT to listen on and DIR to serve from as options passed to this program
+  # Error if an option other than b = address, p = port, d = directory is given to the program
+  local OPTIND opt
+  while getopts 'b:p:d:' opt; do
+    case "$opt" in
+      b) ADDRESS=$OPTARG;;
+      p) PORT=$OPTARG;;
+      d) DIR=$OPTARG;;
+      *) fatal "bad option";;
+    esac
+  done
+
+  cd $DIR || fatal "failed to move to specified directory $DIR"
+
+  clear
+  echo "listening on http://$ADDRESS:$PORT out of $DIR"
+  # fd = filedescriptor, ip = ip address of connecting host
+  # [ip NOT USED]
+  local fd ip
+  while true; do
+    # accept connection write into fd and ip
+    accept -b "$ADDRESS" -v fd -r ip "$PORT" || fatal 'failed to read socket'
+    # processRequest runs in the background it is given the filedescriptor
+    # runs in the background that server can immediately listen to the next connection
+    processRequest "$fd" &
+    exec {fd}>&-
+  done
+
+  # This way of solving things isn't great and causes race conditions but it is the only way I can think of to implement an http server with pure bash
+}
+
+main "$@"
+
+
