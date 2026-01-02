@@ -4,6 +4,14 @@ PORT=8080
 ADDRESS='0.0.0.0'
 DIR='.'
 
+usage(){
+  echo "Usage: bash-web-server -b <host> -p <port> -d <dir> || bash-web-server --help"
+  echo "  host  : Ip Address where the webserver should be hosted"
+  echo "  port  : port on which the webserver should listen"
+  echo "  dir   : directory the webserver should be serving from"
+  echo "  --help: view this message"
+}
+
 fatal(){
   echo '[fatal]' "$@" >&2
   exit 1
@@ -225,11 +233,11 @@ processRequest(){
     printf 'HTTP/1.1 200 OK\r\n' >&"$fd"
     printf 'Content-Type: %s\r\n' $mime >&"$fd"
     printf '\r\n' >&"$fd"
-    cat "$file">&"$fd"
+    tee < "$file" >&"$fd"
   elif [[ -d $path ]]; then
     mime=$(mime-type "$file")
     printf 'HTTP/1.1 200 OK\r\n' >&"$fd"
-    printf 'Content-Type: %s\r\n' $mime >&"$fd"
+    printf 'Content-Type: text/html\r\n' >&"$fd"
     printf '\r\n' >&"$fd"
     listDir "$path" >&"$fd"
   else
@@ -240,20 +248,29 @@ processRequest(){
 }
 
 main (){
+
+  ## If user passes the --help flag as first argument the usage message will be shown and the programm will be exited with code 0
+  if [[ $1 = "--help" ]]; then
+    usage
+    exit 0
+  fi
+
+  # tee is a bash loadable we use except for cat as cat is not a builtin method
+  enable tee || fatal "failed to load tee"
   # Accept is a bash loadable
   #   listens for and accepts a remote network connection on a given port
   #   can only accept a single connection
   enable accept || fatal 'failed to load accept'
 
   # Accept ADDRESS to listen on, PORT to listen on and DIR to serve from as options passed to this program
-  # Error if an option other than b = address, p = port, d = directory is given to the program
+  # Show usage message and exit if an option other then b=host, p=port or d=dir is given to the program
   local OPTIND opt
   while getopts 'b:p:d:' opt; do
     case "$opt" in
       b) ADDRESS=$OPTARG;;
       p) PORT=$OPTARG;;
       d) DIR=$OPTARG;;
-      *) fatal "bad option";;
+      *) usage && fatal '$opt is not a valid option';;
     esac
   done
 
